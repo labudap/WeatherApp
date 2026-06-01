@@ -36,7 +36,31 @@ def _to_history_entry(row: WeatherQuery) -> WeatherHistoryEntry:
             unit=row.unit,
         ),
         query_timestamp=row.timestamp,
+        is_cached=row.is_cached,
     )
+
+
+async def _record_weather_query(
+    db: AsyncSession,
+    *,
+    city_name: str,
+    temperature: float,
+    description: str,
+    unit: str,
+    is_cached: bool,
+) -> WeatherQuery:
+    new_query = WeatherQuery(
+        city_name=city_name,
+        temperature=temperature,
+        description=description,
+        timestamp=datetime.utcnow(),
+        is_cached=is_cached,
+        unit=unit,
+    )
+    db.add(new_query)
+    await db.commit()
+    await db.refresh(new_query)
+    return new_query
 
 
 def _history_filters(
@@ -113,14 +137,13 @@ async def get_weather(
     cached_query = result.scalar_one_or_none()
 
     if cached_query:
-        return WeatherResponse(
-            id=cached_query.id,
-            city_name=cached_query.city_name,
+        return await _record_weather_query(
+            db,
+            city_name=request_data.city_name,
             temperature=cached_query.temperature,
             description=cached_query.description,
-            timestamp=cached_query.timestamp,
+            unit=request_data.unit,
             is_cached=True,
-            unit=cached_query.unit,
         )
 
     api_data = await weather_service.fetch_weather(
@@ -128,20 +151,14 @@ async def get_weather(
         unit=request_data.unit,
     )
 
-    new_query = WeatherQuery(
+    return await _record_weather_query(
+        db,
         city_name=request_data.city_name,
         temperature=api_data["temperature"],
         description=api_data["description"],
-        timestamp=datetime.utcnow(),
-        is_cached=False,
         unit=request_data.unit,
+        is_cached=False,
     )
-
-    db.add(new_query)
-    await db.commit()
-    await db.refresh(new_query)
-
-    return new_query
 
 
 @router.get("/history", response_model=WeatherHistoryListResponse)
@@ -210,9 +227,16 @@ async def export_query_history_csv(
 
     buffer = io.StringIO()
     writer = csv.writer(buffer)
-    writer.writerow(["city_name", "weather_details", "query_timestamp"])
+    writer.writerow(["city_name", "weather_details", "query_timestamp", "is_cached"])
     for row in rows:
-        writer.writerow([row.city_name, _format_weather_details(row), row.timestamp.isoformat()])
+        writer.writerow(
+            [
+                row.city_name,
+                _format_weather_details(row),
+                row.timestamp.isoformat(),
+                row.is_cached,
+            ]
+        )
 
     return Response(
         content=buffer.getvalue(),
