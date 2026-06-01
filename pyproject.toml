@@ -7,7 +7,8 @@ select = ["E", "F", "I", "B", "C4", "UP"]
 ignore = []
 
 [tool.ruff.lint.isort]
-known-first-party = ["app"]
+known-first-party = ["app", "tests"]
+force-to-top = ["tests.bootstrap"]
 
 [tool.ruff.format]
 quote-style = "double"

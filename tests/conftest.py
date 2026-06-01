@@ -1,4 +1,3 @@
-import os
 from collections.abc import AsyncGenerator
 from unittest.mock import AsyncMock, patch
 
@@ -9,16 +8,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
-os.environ["DATABASE_URL"] = "sqlite+aiosqlite:///:memory:"
-os.environ["WEATHER_API_KEY"] = "test-key"
-os.environ["WEATHER_API_URL"] = "http://weather.test"
-os.environ["RATE_LIMIT_PER_MINUTE"] = "3"
-
-from app.api import endpoints as endpoints_module 
-from app.core.database import Base, get_db 
-from app.core.limiter import limiter 
-from app.main import app 
-from app.models.weather import WeatherQuery 
+import tests.bootstrap
+from app.api import endpoints as endpoints_module
+from app.core.database import Base, get_db
+from app.core.limiter import limiter
+from app.main import app
+from app.models.weather import WeatherQuery
 
 test_engine = None
 TestSessionLocal = None
@@ -44,6 +39,7 @@ async def _override_get_db() -> AsyncGenerator[AsyncSession, None]:
 async def prepared_db() -> AsyncGenerator[None, None]:
     global test_engine, TestSessionLocal
 
+    assert tests.bootstrap.CONFIGURED
     limiter.reset()
     test_engine = _build_test_engine()
     TestSessionLocal = async_sessionmaker(
