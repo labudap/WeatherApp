@@ -41,3 +41,27 @@ class WeatherResponse(BaseModel):
     model_config = {
         "from_attributes": True,
     }
+
+
+class WeatherDetails(BaseModel):
+    temperature: float
+    description: str
+    unit: str
+
+    @property
+    def summary(self) -> str:
+        return f"{self.temperature}°{self.unit}, {self.description}"
+
+
+class WeatherHistoryEntry(BaseModel):
+    city_name: str
+    weather_details: WeatherDetails
+    query_timestamp: datetime
+
+
+class WeatherHistoryListResponse(BaseModel):
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+    items: list[WeatherHistoryEntry]

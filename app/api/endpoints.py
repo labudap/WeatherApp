@@ -1,19 +1,61 @@
 from datetime import datetime, timedelta
+from math import ceil
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import desc, select
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql import ColumnElement
 
 from app.core.config import settings
 from app.core.database import get_db
 from app.core.limiter import limiter
 from app.models.weather import WeatherQuery
-from app.schemas.weather import WeatherRequest, WeatherResponse
+from app.schemas.weather import (
+    WeatherDetails,
+    WeatherHistoryEntry,
+    WeatherHistoryListResponse,
+    WeatherRequest,
+    WeatherResponse,
+)
 from app.services.weather_api import WeatherAPIService
 
-router = APIRouter(prefix="/weather", tags=["Weather"])
+router = APIRouter(tags=["Weather"])
 weather_service = WeatherAPIService()
+
+
+def _to_history_entry(row: WeatherQuery) -> WeatherHistoryEntry:
+    return WeatherHistoryEntry(
+        city_name=row.city_name,
+        weather_details=WeatherDetails(
+            temperature=row.temperature,
+            description=row.description,
+            unit=row.unit,
+        ),
+        query_timestamp=row.timestamp,
+    )
+
+
+def _history_filters(
+    city: str | None,
+    date_from: datetime | None,
+    date_to: datetime | None,
+) -> list[ColumnElement[bool]]:
+    if date_from is not None and date_to is not None and date_from > date_to:
+        raise HTTPException(
+            status_code=422,
+            detail="'date_from' must be earlier than or equal to 'date_to'.",
+        )
+
+    conditions: list[ColumnElement[bool]] = []
+    if city is not None:
+        conditions.append(WeatherQuery.city_name.ilike(f"%{city.strip()}%"))
+    if date_from is not None:
+        conditions.append(WeatherQuery.timestamp >= date_from)
+    if date_to is not None:
+        conditions.append(WeatherQuery.timestamp <= date_to)
+    return conditions
+
 
 @router.get("", response_model=WeatherResponse)
 @limiter.limit(f"{settings.RATE_LIMIT_PER_MINUTE}/minute")
@@ -24,7 +66,7 @@ async def get_weather(
     db: Annotated[AsyncSession, Depends(get_db)] = None,
 ):
     request_data = WeatherRequest(city_name=city, unit=unit)
-    
+
     time_threshold = datetime.utcnow() - timedelta(minutes=5)
 
     query = (
@@ -32,12 +74,12 @@ async def get_weather(
         .where(
             WeatherQuery.city_name == request_data.city_name,
             WeatherQuery.unit == request_data.unit,
-            WeatherQuery.timestamp >= time_threshold
+            WeatherQuery.timestamp >= time_threshold,
         )
         .order_by(desc(WeatherQuery.timestamp))
         .limit(1)
     )
-    
+
     result = await db.execute(query)
     cached_query = result.scalar_one_or_none()
 
@@ -49,12 +91,12 @@ async def get_weather(
             description=cached_query.description,
             timestamp=cached_query.timestamp,
             is_cached=True,
-            unit=cached_query.unit
+            unit=cached_query.unit,
         )
 
     api_data = await weather_service.fetch_weather(
-        city_name=request_data.city_name, 
-        unit=request_data.unit
+        city_name=request_data.city_name,
+        unit=request_data.unit,
     )
 
     new_query = WeatherQuery(
@@ -63,11 +105,59 @@ async def get_weather(
         description=api_data["description"],
         timestamp=datetime.utcnow(),
         is_cached=False,
-        unit=request_data.unit
+        unit=request_data.unit,
     )
-    
+
     db.add(new_query)
     await db.commit()
     await db.refresh(new_query)
 
     return new_query
+
+
+@router.get("/history", response_model=WeatherHistoryListResponse)
+async def get_query_history(
+    page: Annotated[int, Query(ge=1, description="Page number")] = 1,
+    page_size: Annotated[
+        int, Query(ge=1, le=100, description="Records per page")
+    ] = 10,
+    city: Annotated[
+        str | None, Query(min_length=1, description="Filter by city (substring, case-insensitive)")
+    ] = None,
+    date_from: Annotated[
+        datetime | None, Query(description="Filter from timestamp (inclusive)")
+    ] = None,
+    date_to: Annotated[
+        datetime | None, Query(description="Filter to timestamp (inclusive)")
+    ] = None,
+    db: Annotated[AsyncSession, Depends(get_db)] = None,
+):
+    conditions = _history_filters(city, date_from, date_to)
+    offset = (page - 1) * page_size
+
+    count_stmt = select(func.count()).select_from(WeatherQuery)
+    if conditions:
+        count_stmt = count_stmt.where(*conditions)
+
+    total_result = await db.execute(count_stmt)
+    total = total_result.scalar_one()
+    total_pages = ceil(total / page_size) if total else 0
+
+    if page > 1 and total > 0 and offset >= total:
+        raise HTTPException(status_code=404, detail="Page not found.")
+
+    query = select(WeatherQuery).order_by(desc(WeatherQuery.timestamp))
+    if conditions:
+        query = query.where(*conditions)
+    query = query.limit(page_size).offset(offset)
+
+    result = await db.execute(query)
+    rows = result.scalars().all()
+
+    return WeatherHistoryListResponse(
+        total=total,
+        page=page,
+        page_size=page_size,
+        total_pages=total_pages,
+        items=[_to_history_entry(row) for row in rows],
+    )
