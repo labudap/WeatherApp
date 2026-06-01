@@ -57,6 +57,7 @@ class WeatherHistoryEntry(BaseModel):
     city_name: str
     weather_details: WeatherDetails
     query_timestamp: datetime
+    is_cached: bool
 
 
 class WeatherHistoryListResponse(BaseModel):
