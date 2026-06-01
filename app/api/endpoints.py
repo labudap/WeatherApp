@@ -1,8 +1,11 @@
+import csv
+import io
 from datetime import datetime, timedelta
 from math import ceil
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import Response
 from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
@@ -55,6 +58,32 @@ def _history_filters(
     if date_to is not None:
         conditions.append(WeatherQuery.timestamp <= date_to)
     return conditions
+
+
+def _format_weather_details(row: WeatherQuery) -> str:
+    return f"{row.temperature}°{row.unit}, {row.description}"
+
+
+async def _fetch_history_rows(
+    db: AsyncSession,
+    *,
+    city: str | None,
+    date_from: datetime | None,
+    date_to: datetime | None,
+    limit: int | None = None,
+    offset: int | None = None,
+) -> list[WeatherQuery]:
+    conditions = _history_filters(city, date_from, date_to)
+    query = select(WeatherQuery).order_by(desc(WeatherQuery.timestamp))
+    if conditions:
+        query = query.where(*conditions)
+    if limit is not None:
+        query = query.limit(limit)
+    if offset is not None:
+        query = query.offset(offset)
+
+    result = await db.execute(query)
+    return list(result.scalars().all())
 
 
 @router.get("", response_model=WeatherResponse)
@@ -132,8 +161,8 @@ async def get_query_history(
     ] = None,
     db: Annotated[AsyncSession, Depends(get_db)] = None,
 ):
-    conditions = _history_filters(city, date_from, date_to)
     offset = (page - 1) * page_size
+    conditions = _history_filters(city, date_from, date_to)
 
     count_stmt = select(func.count()).select_from(WeatherQuery)
     if conditions:
@@ -146,13 +175,14 @@ async def get_query_history(
     if page > 1 and total > 0 and offset >= total:
         raise HTTPException(status_code=404, detail="Page not found.")
 
-    query = select(WeatherQuery).order_by(desc(WeatherQuery.timestamp))
-    if conditions:
-        query = query.where(*conditions)
-    query = query.limit(page_size).offset(offset)
-
-    result = await db.execute(query)
-    rows = result.scalars().all()
+    rows = await _fetch_history_rows(
+        db,
+        city=city,
+        date_from=date_from,
+        date_to=date_to,
+        limit=page_size,
+        offset=offset,
+    )
 
     return WeatherHistoryListResponse(
         total=total,
@@ -160,4 +190,32 @@ async def get_query_history(
         page_size=page_size,
         total_pages=total_pages,
         items=[_to_history_entry(row) for row in rows],
+    )
+
+
+@router.get("/history/export")
+async def export_query_history_csv(
+    city: Annotated[
+        str | None, Query(min_length=1, description="Filter by city (substring, case-insensitive)")
+    ] = None,
+    date_from: Annotated[
+        datetime | None, Query(description="Filter from timestamp (inclusive)")
+    ] = None,
+    date_to: Annotated[
+        datetime | None, Query(description="Filter to timestamp (inclusive)")
+    ] = None,
+    db: Annotated[AsyncSession, Depends(get_db)] = None,
+) -> Response:
+    rows = await _fetch_history_rows(db, city=city, date_from=date_from, date_to=date_to)
+
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["city_name", "weather_details", "query_timestamp"])
+    for row in rows:
+        writer.writerow([row.city_name, _format_weather_details(row), row.timestamp.isoformat()])
+
+    return Response(
+        content=buffer.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": 'attachment; filename="weather_query_history.csv"'},
     )
